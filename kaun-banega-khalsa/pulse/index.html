@@ -827,7 +827,9 @@
       quizTimeRemaining: 0,
       quizElapsedTime: 0,
       hasSubmittedAnswer: false,
+      isSubmittingAnswer: false,
       userSelectedOption: null,
+      answeredByQuestionId: new Map(),
       responseCounts: [0, 0, 0, 0],
       totalResponses: 0,
       spotlightedItem: null,
@@ -851,6 +853,52 @@
     };
 
     let lastRenderedQrSize = 0;
+
+    function getAnswerStorageKey(eventCode, questionId) {
+      const cleanCode = String(eventCode || state.eventCode || '').replace(/^#/, '').trim().toUpperCase();
+      const cleanQId = String(questionId || '').trim();
+      return `pulse_answered_${cleanCode}_${cleanQId}`;
+    }
+
+    function getRecordedAnswer(questionId) {
+      const cleanQId = String(questionId || '').trim();
+      if (!cleanQId) return null;
+      if (state.answeredByQuestionId.has(cleanQId)) {
+        return state.answeredByQuestionId.get(cleanQId);
+      }
+      try {
+        const stored = sessionStorage.getItem(getAnswerStorageKey(state.eventCode, cleanQId));
+        if (stored !== null) {
+          const parsedIdx = parseInt(stored, 10);
+          if (!Number.isNaN(parsedIdx)) {
+            state.answeredByQuestionId.set(cleanQId, parsedIdx);
+            return parsedIdx;
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    function recordAnswerSelection(questionId, selectedIndex) {
+      const cleanQId = String(questionId || '').trim();
+      if (!cleanQId) return;
+      state.answeredByQuestionId.set(cleanQId, selectedIndex);
+      try {
+        sessionStorage.setItem(getAnswerStorageKey(state.eventCode, cleanQId), String(selectedIndex));
+      } catch (e) {}
+    }
+
+    function clearRecordedAnswersForEvent(eventCode) {
+      const cleanCode = String(eventCode || state.eventCode || '').replace(/^#/, '').trim().toUpperCase();
+      state.answeredByQuestionId.clear();
+      try {
+        const prefix = `pulse_answered_${cleanCode}_`;
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith(prefix)) sessionStorage.removeItem(k);
+        }
+      } catch (e) {}
+    }
 
     function scrollToSection(elementId) {
       if (state.view !== 'presenter') {
@@ -1562,11 +1610,13 @@
         deck = seriesQuestions.length > 0 ? seriesQuestions : state.quizDeck;
       }
 
+      clearRecordedAnswersForEvent(cleanCode);
       state.sideQuizActive = true;
       state.sideQuizQuestions = deck;
       state.sideQuizIndex = 0;
       state.sideQuizAnswers = {};
       state.sideQuizCompleted = false;
+      state.isSubmittingAnswer = false;
 
       if (deck.length > 0) loadSideQuizQuestion(0);
     }
@@ -1580,10 +1630,16 @@
       state.activeQuizQuestion = q;
       state.activeQuizQuestionId = qId;
       state.quizTimeRemaining = 0;
+      state.isSubmittingAnswer = false;
 
-      if (state.sideQuizAnswers[qId] !== undefined) {
+      const priorAnswer = state.sideQuizAnswers[qId] !== undefined
+        ? state.sideQuizAnswers[qId]
+        : getRecordedAnswer(qId);
+
+      if (priorAnswer !== null && priorAnswer !== undefined) {
+        state.sideQuizAnswers[qId] = priorAnswer;
         state.hasSubmittedAnswer = true;
-        state.userSelectedOption = state.sideQuizAnswers[qId];
+        state.userSelectedOption = priorAnswer;
       } else {
         state.hasSubmittedAnswer = false;
         state.userSelectedOption = null;
@@ -1621,10 +1677,14 @@
       state.snapshotTotalsByUser = new Map();
       state.awardedByUserQuiz = new Map();
       state.countedAnswerUsers = new Set();
+      state.answeredByQuestionId = new Map();
       state.lastPulseId = 0;
       state.lastResetPulseId = 0;
       state.activeQuizQuestion = null;
       state.activeQuizQuestionId = null;
+      state.hasSubmittedAnswer = false;
+      state.isSubmittingAnswer = false;
+      state.userSelectedOption = null;
       state.spotlightedItem = null;
       state.autoRefreshEnabled = state.view === 'audience' && !isSideQuizCode(clean);
       renderAutoRefreshUI();
@@ -1902,9 +1962,22 @@
             }
 
             if (p.event_type === 'quiz_answer' && meta) {
+              const cleanUser = String(meta.userName || meta.user || p.session_id || '').trim();
+              const cleanQuizId = String(meta.quizId ?? meta.questionId ?? 'default').trim();
+
+              if (cleanUser && state.userName && cleanUser === state.userName && cleanQuizId) {
+                const selectedIdx = Number(meta.selectedIndex);
+                if (!Number.isNaN(selectedIdx)) {
+                  recordAnswerSelection(cleanQuizId, selectedIdx);
+                  if (activeQId && cleanQuizId === activeQId) {
+                    state.hasSubmittedAnswer = true;
+                    state.userSelectedOption = selectedIdx;
+                    quizStateChanged = true;
+                  }
+                }
+              }
+
               if (pulseNumId > state.lastResetPulseId) {
-                const cleanUser = String(meta.userName || meta.user || p.session_id || '').trim();
-                const cleanQuizId = String(meta.quizId ?? meta.questionId ?? 'default').trim();
                 const points = Math.max(0, Number(meta.pointsEarned ?? meta.points) || 0);
 
                 if (cleanUser) {
@@ -1957,6 +2030,7 @@
                 state.activeQuizQuestionStartedAt = null;
                 state.spotlightedItem = null;
                 state.hasSubmittedAnswer = false;
+                state.isSubmittingAnswer = false;
                 state.userSelectedOption = null;
                 state.responseCounts = [0, 0, 0, 0];
                 state.totalResponses = 0;
@@ -1979,10 +2053,15 @@
               if (startedAt && startedAt <= state.lastQuizClearedAt) return;
 
               if (state.activeQuizQuestionId !== q.id || !state.activeQuizQuestion) {
+                const qKey = q.id || q.title;
+                const priorSelection = getRecordedAnswer(qKey);
+                const alreadyAnswered = priorSelection !== null && priorSelection !== undefined;
+
                 state.activeQuizQuestion = q;
                 state.activeQuizQuestionId = q.id;
-                state.hasSubmittedAnswer = false;
-                state.userSelectedOption = null;
+                state.hasSubmittedAnswer = alreadyAnswered;
+                state.isSubmittingAnswer = false;
+                state.userSelectedOption = alreadyAnswered ? priorSelection : null;
                 state.responseCounts = [0, 0, 0, 0];
                 state.totalResponses = 0;
                 state.countedAnswerUsers.clear();
@@ -2767,6 +2846,7 @@
       state.activeQuizQuestion = releasedQuiz;
       state.activeQuizQuestionId = releasedQuiz.id;
       state.hasSubmittedAnswer = false;
+      state.isSubmittingAnswer = false;
       state.userSelectedOption = null;
       state.responseCounts = [0, 0, 0, 0];
       state.totalResponses = 0;
@@ -2805,6 +2885,7 @@
       state.activeQuizQuestionId = null;
       state.activeQuizQuestionStartedAt = null;
       state.hasSubmittedAnswer = false;
+      state.isSubmittingAnswer = false;
       state.userSelectedOption = null;
       state.spotlightedItem = null;
       state.confettiFired = false;
@@ -2823,30 +2904,59 @@
     }
 
     async function submitAudienceAnswer(selectedIndex) {
-      if (!state.activeQuizQuestion) return;
-      checkParticipantName();
+      if (!state.activeQuizQuestion || state.hasSubmittedAnswer || state.isSubmittingAnswer) return;
 
-      const questionId = state.activeQuizQuestion.id || state.activeQuizQuestion.title;
-      const userAwardKey = `${state.userName}::${questionId}`;
+      const activeQ = state.activeQuizQuestion;
+      const questionId = activeQ.id || activeQ.title;
+      const isUnlimited = (Number(activeQ.timeLimit) === 0 || !state.presenterTimerMode) && !state.sideQuizActive;
+      const roundClosed = !state.sideQuizActive && (
+        isUnlimited
+          ? Boolean(activeQ.stoppedAt || (state.quizTimeRemaining === 0 && state.activeQuizTimer === null))
+          : (state.quizTimeRemaining <= 0)
+      );
+      if (roundClosed) return;
 
-      if (state.hasSubmittedAnswer || state.awardedByUserQuiz.has(userAwardKey)) {
-        alert("You have already submitted an answer for this question.");
+      const priorSelection = getRecordedAnswer(questionId);
+      if (priorSelection !== null && priorSelection !== undefined) {
+        state.hasSubmittedAnswer = true;
+        state.userSelectedOption = priorSelection;
+        renderAudienceQuizPane();
         return;
       }
 
+      // Lock immediately in state, session storage, and live DOM buttons before any async or prompt work
       state.hasSubmittedAnswer = true;
+      state.isSubmittingAnswer = true;
       state.userSelectedOption = selectedIndex;
+      recordAnswerSelection(questionId, selectedIndex);
 
-      const isCorrect = selectedIndex === state.activeQuizQuestion.correct;
+      if (state.sideQuizActive) {
+        state.sideQuizAnswers[questionId] = selectedIndex;
+      }
+
+      document.querySelectorAll('#audienceQuizContainer button[data-quiz-option]').forEach(btn => {
+        btn.disabled = true;
+      });
+
+      renderAudienceQuizPane();
+
+      checkParticipantName();
+      const userAwardKey = `${state.userName}::${questionId}`;
+      if (state.awardedByUserQuiz.has(userAwardKey)) {
+        state.isSubmittingAnswer = false;
+        return;
+      }
+
+      const isCorrect = selectedIndex === activeQ.correct;
       updateUserStreak(state.userName, isCorrect);
       if (isCorrect) playSound('success');
 
       let pointsEarned = 0;
       if (isCorrect) {
-        const maxPoints = (state.activeQuizQuestion && state.activeQuizQuestion.points !== undefined)
-          ? Number(state.activeQuizQuestion.points)
+        const maxPoints = (activeQ && activeQ.points !== undefined)
+          ? Number(activeQ.points)
           : 100;
-        const totalTime = Number(state.activeQuizQuestion.timeLimit) || 0;
+        const totalTime = Number(activeQ.timeLimit) || 0;
 
         let speedRatio = 1.0;
         if (totalTime > 0 && state.presenterTimerMode) {
@@ -2857,14 +2967,15 @@
         pointsEarned = Math.round(maxPoints * (0.5 + (0.5 * speedRatio)));
       }
 
-      if (state.sideQuizActive) {
-        state.sideQuizAnswers[questionId] = selectedIndex;
-      }
-
-      renderAudienceQuizPane();
+      state.awardedByUserQuiz.set(userAwardKey, pointsEarned);
       renderSpotlight();
-      await sendPulse('quiz_answer', { quizId: questionId, selectedIndex, isCorrect, userName: state.userName, pointsEarned });
-      await fetchPulseDatabase();
+
+      try {
+        await sendPulse('quiz_answer', { quizId: questionId, selectedIndex, isCorrect, userName: state.userName, pointsEarned });
+        await fetchPulseDatabase();
+      } finally {
+        state.isSubmittingAnswer = false;
+      }
     }
 
     async function summarizeOrEnhanceQuestion() {
@@ -3074,10 +3185,19 @@
         return;
       }
 
+      const qKey = activeQ.id || activeQ.title;
+      const recordedChoice = getRecordedAnswer(qKey);
+      if (!state.hasSubmittedAnswer && recordedChoice !== null && recordedChoice !== undefined) {
+        state.hasSubmittedAnswer = true;
+        state.userSelectedOption = recordedChoice;
+      }
+
       const isUnlimited = (Number(activeQ.timeLimit) === 0 || !state.presenterTimerMode) && !state.sideQuizActive;
       const showAnswerAndVotes = state.sideQuizActive
         ? state.hasSubmittedAnswer
         : (isUnlimited ? (activeQ.stoppedAt || (state.quizTimeRemaining === 0 && state.activeQuizTimer === null)) : (state.quizTimeRemaining <= 0));
+
+      const isLocked = Boolean(state.hasSubmittedAnswer || state.isSubmittingAnswer || showAnswerAndVotes);
 
       if (showAnswerAndVotes && state.userSelectedOption !== null && state.userSelectedOption === activeQ.correct && !state.confettiFired) {
         state.confettiFired = true;
@@ -3147,15 +3267,19 @@
                 } else {
                   btnStyle = `${style.class} opacity-40 grayscale-[30%] brightness-75 scale-95 shadow-none`;
                 }
-              } else if (isSelected) {
-                btnStyle = `${style.class} ring-4 ring-white dark:ring-slate-900 font-black scale-[1.02]`;
+              } else if (state.hasSubmittedAnswer) {
+                if (isSelected) {
+                  btnStyle = `${style.class} ring-4 ring-white dark:ring-slate-900 font-black scale-[1.02] cursor-not-allowed`;
+                } else {
+                  btnStyle = `${style.class} opacity-45 brightness-75 cursor-not-allowed shadow-none`;
+                }
               }
 
               return `
-                <button onclick="submitAudienceAnswer(${idx})" ${state.hasSubmittedAnswer || showAnswerAndVotes ? 'disabled' : ''} class="w-full p-5 sm:p-6 rounded-2xl text-left font-extrabold text-base sm:text-lg transition transform active:scale-95 flex flex-col justify-between ${btnStyle}">
+                <button type="button" data-quiz-option="${idx}" onclick="submitAudienceAnswer(${idx})" ${isLocked ? 'disabled aria-disabled="true"' : ''} class="w-full p-5 sm:p-6 rounded-2xl text-left font-extrabold text-base sm:text-lg transition flex flex-col justify-between ${isLocked ? 'pointer-events-none select-none' : 'transform active:scale-95'} ${btnStyle}">
                   <div class="flex items-center justify-between w-full">
                     <span>${style.symbol} ${opt}</span>
-                    ${showAnswerAndVotes && isCorrect ? '<span class="bg-black/40 text-emerald-300 px-2 py-0.5 rounded-full text-xs font-bold border border-emerald-400">CORRECT</span>' : ''}
+                    ${showAnswerAndVotes && isCorrect ? '<span class="bg-black/40 text-emerald-300 px-2 py-0.5 rounded-full text-xs font-bold border border-emerald-400">CORRECT</span>' : (state.hasSubmittedAnswer && isSelected ? '<span class="bg-black/40 text-white px-2 py-0.5 rounded-full text-xs font-bold border border-white/60">SELECTED</span>' : '')}
                   </div>
                   <div class="mt-4 pt-2 border-t border-white/20 text-xs font-mono font-bold flex justify-between text-white/90">
                     <span>Responses: ${count} received</span><span>${showAnswerAndVotes && !state.sideQuizActive ? `${pct}%` : ''}</span>
