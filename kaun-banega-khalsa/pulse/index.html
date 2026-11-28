@@ -198,6 +198,10 @@
             <i data-lucide="edit-2" class="w-3 h-3"></i>
           </button>
         </div>
+        <div class="flex items-center space-x-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-bold px-2">
+          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+          <span>Live Sync Active</span>
+        </div>
       </div>
 
       <!-- TAB 1: AUDIENCE Q&A -->
@@ -1622,7 +1626,7 @@
       state.activeQuizQuestion = null;
       state.activeQuizQuestionId = null;
       state.spotlightedItem = null;
-      state.autoRefreshEnabled = false;
+      state.autoRefreshEnabled = state.view === 'audience' && !isSideQuizCode(clean);
       renderAutoRefreshUI();
       processedPulseIds.clear();
 
@@ -1720,19 +1724,26 @@
       state.activeQuizTimer = setInterval(updateTimer, 1000);
     }
 
+    function shouldPollPulse() {
+      if (document.hidden) return false;
+      // Audience devices in a live session must always poll for newly released questions
+      if (state.view === 'audience' && !state.sideQuizActive) return true;
+      return Boolean(state.autoRefreshEnabled);
+    }
+
     function initPresenterApp() {
       fetchPulseDatabase();
       setInterval(() => {
-        if (!document.hidden && state.autoRefreshEnabled) {
+        if (shouldPollPulse()) {
           fetchPulseDatabase();
           if (state.leaderboardMode === 'series') {
             fetchSeriesLeaderboardFromD1();
           }
         }
-      }, 5000);
+      }, 3000);
 
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && state.autoRefreshEnabled) {
+        if (shouldPollPulse()) {
           fetchPulseDatabase();
           if (state.leaderboardMode === 'series') {
             fetchSeriesLeaderboardFromD1();
@@ -1792,10 +1803,11 @@
         let questionsChanged = false;
         let autoRefreshTriggeredOn = false;
         let autoRefreshTriggeredOff = false;
+        let shouldJumpAudienceToQuiz = false;
 
         while (keepFetching) {
           const afterParam = state.lastPulseId > 0 ? `&afterId=${encodeURIComponent(state.lastPulseId)}` : '';
-          const res = await fetch(`/api/pulse?eventCode=${encodeURIComponent(cleanCode)}${afterParam}`);
+          const res = await fetch(`/api/pulse?eventCode=${encodeURIComponent(cleanCode)}${afterParam}`, { cache: 'no-store' });
           if (!res.ok) break;
           const data = await res.json();
 
@@ -1953,8 +1965,10 @@
                   clearInterval(state.activeQuizTimer);
                   state.activeQuizTimer = null;
                 }
-                autoRefreshTriggeredOff = true;
-                autoRefreshTriggeredOn = false;
+                if (state.view !== 'audience') {
+                  autoRefreshTriggeredOff = true;
+                  autoRefreshTriggeredOn = false;
+                }
                 quizStateChanged = true;
               }
             }
@@ -1974,7 +1988,12 @@
                 state.countedAnswerUsers.clear();
                 state.spotlightedItem = { type: 'quiz', data: q };
                 startQuizTimer(q.id, q.timeLimit !== undefined ? Number(q.timeLimit) : 30, startedAt || Date.now());
-                if (!state.sideQuizActive && isQuizRoundCurrentlyOpen(q, startedAt, Boolean(q.stoppedAt))) {
+
+                if (state.view === 'audience' && !state.sideQuizActive) {
+                  shouldJumpAudienceToQuiz = true;
+                  autoRefreshTriggeredOn = true;
+                  autoRefreshTriggeredOff = false;
+                } else if (!state.sideQuizActive && isQuizRoundCurrentlyOpen(q, startedAt, Boolean(q.stoppedAt))) {
                   autoRefreshTriggeredOn = true;
                   autoRefreshTriggeredOff = false;
                 }
@@ -1990,8 +2009,10 @@
                   clearInterval(state.activeQuizTimer);
                   state.activeQuizTimer = null;
                 }
-                autoRefreshTriggeredOff = true;
-                autoRefreshTriggeredOn = false;
+                if (state.view !== 'audience') {
+                  autoRefreshTriggeredOff = true;
+                  autoRefreshTriggeredOn = false;
+                }
                 quizStateChanged = true;
               }
             }
@@ -2063,6 +2084,9 @@
           renderAudienceQuizPane();
           renderSpotlight();
         }
+        if (shouldJumpAudienceToQuiz && state.view === 'audience' && state.audienceTab !== 'quiz') {
+          switchAudienceTab('quiz', true);
+        }
         if (leaderboardChanged || quizStateChanged) {
           renderLeaderboard();
         }
@@ -2116,12 +2140,14 @@
 
       if (viewMode === 'audience') {
         checkParticipantName();
+        if (!state.sideQuizActive) state.autoRefreshEnabled = true;
         audView.classList.remove('hidden'); audView.classList.add('flex');
         presView.classList.add('hidden'); presView.classList.remove('flex');
         if (bottomNav) bottomNav.classList.remove('hidden');
         if (presenterBottomNav) presenterBottomNav.classList.add('hidden');
         if (audBtn) audBtn.className = activeClass;
         if (presBtn) presBtn.className = inactiveClass;
+        fetchPulseDatabase();
       } else {
         presView.classList.remove('hidden'); presView.classList.add('flex');
         audView.classList.add('hidden'); audView.classList.remove('flex');
@@ -2478,7 +2504,7 @@
       switchAudienceTab('quiz');
     }
 
-    function switchAudienceTab(tab) {
+    function switchAudienceTab(tab, skipFetch = false) {
       if (tab === 'quiz' || tab === 'leaderboard' || tab === 'sidequizzes') checkParticipantName();
       state.audienceTab = tab;
 
@@ -2500,6 +2526,14 @@
       if (mobileSide) mobileSide.className = tab === 'sidequizzes' ? activeClass : inactiveClass;
       if (mobileLdr) mobileLdr.className = tab === 'leaderboard' ? activeClass : inactiveClass;
 
+      if (tab === 'quiz') {
+        if (!state.sideQuizActive) {
+          state.autoRefreshEnabled = true;
+          renderAutoRefreshUI();
+          if (!skipFetch) fetchPulseDatabase();
+        }
+        renderAudienceQuizPane();
+      }
       if (tab === 'sidequizzes') renderAudienceSideQuizzesPane();
       if (tab === 'leaderboard') {
         renderLeaderboard();
@@ -3034,7 +3068,7 @@
               <i data-lucide="clock" class="w-6 h-6"></i>
             </div>
             <h2 class="text-lg font-bold text-slate-900 dark:text-white">Waiting for Presenter...</h2>
-            <p class="text-slate-500 dark:text-gray-400 max-w-md mx-auto text-xs">When a live quiz question is released, it will appear here instantly (and Auto Refresh will switch ON)! Or select a side quiz from the <strong>Side Quizzes</strong> tab.</p>
+            <p class="text-slate-500 dark:text-gray-400 max-w-md mx-auto text-xs">When a live quiz question is released, it will appear here instantly! Or select a side quiz from the <strong>Side Quizzes</strong> tab.</p>
           </div>
         `;
         return;
