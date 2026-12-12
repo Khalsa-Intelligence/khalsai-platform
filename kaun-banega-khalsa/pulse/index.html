@@ -854,6 +854,37 @@
 
     let lastRenderedQrSize = 0;
 
+    function normalizeTimestampMs(rawTs) {
+      let ts = Number(rawTs) || 0;
+      if (ts > 0 && ts < 1e11) {
+        ts = ts * 1000;
+      }
+      const now = Date.now();
+      if (!ts || ts > now + 5000) {
+        return now;
+      }
+      return ts;
+    }
+
+    function getClearedStorageKey(eventCode) {
+      const cleanCode = String(eventCode || state.eventCode || '').replace(/^#/, '').trim().toUpperCase();
+      return `pulse_cleared_${cleanCode}`;
+    }
+
+    function saveClearedTimestamp(eventCode, ts) {
+      try {
+        sessionStorage.setItem(getClearedStorageKey(eventCode), String(ts));
+      } catch (e) {}
+    }
+
+    function loadClearedTimestamp(eventCode) {
+      try {
+        return Number(sessionStorage.getItem(getClearedStorageKey(eventCode)) || 0) || 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+
     function getAnswerStorageKey(eventCode, questionId) {
       const cleanCode = String(eventCode || state.eventCode || '').replace(/^#/, '').trim().toUpperCase();
       const cleanQId = String(questionId || '').trim();
@@ -932,8 +963,7 @@
       if (!limitSec || limitSec <= 0 || !state.presenterTimerMode) {
         return true;
       }
-      const startMs = Number(startedAtMs) || 0;
-      if (!startMs) return false;
+      const startMs = normalizeTimestampMs(startedAtMs);
       return (Date.now() - startMs) < (limitSec * 1000);
     }
 
@@ -1008,6 +1038,28 @@
       return String(rawKey).trim();
     }
 
+    function parseCorrectIndex(rawCorrect, options = []) {
+      if (typeof rawCorrect === 'number' && !Number.isNaN(rawCorrect)) {
+        return (rawCorrect >= 0 && rawCorrect < 4) ? Math.floor(rawCorrect) : 0;
+      }
+      if (typeof rawCorrect === 'string') {
+        const trimmed = rawCorrect.trim();
+        const letterMap = { A: 0, B: 1, C: 2, D: 3 };
+        if (letterMap[trimmed.toUpperCase()] !== undefined) {
+          return letterMap[trimmed.toUpperCase()];
+        }
+        const num = parseInt(trimmed, 10);
+        if (!Number.isNaN(num) && num >= 0 && num < 4) {
+          return num;
+        }
+        const textIdx = options.findIndex(
+          opt => String(opt).trim().toLowerCase() === trimmed.toLowerCase()
+        );
+        if (textIdx >= 0) return textIdx;
+      }
+      return 0;
+    }
+
     function normalizeQuestionItem(rawQ, sourceSession = '', fallbackId = '') {
       const q = (rawQ && rawQ.quiz) ? rawQ.quiz : (rawQ || {});
       const id = String(q.id || fallbackId || ('q_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)));
@@ -1015,14 +1067,18 @@
         ? q.options.slice(0, 4).map((o, i) => o || ['Option A', 'Option B', 'Option C', 'Option D'][i])
         : ['Option A', 'Option B', 'Option C', 'Option D'];
 
+      const rawCorrect = q.correct !== undefined && q.correct !== null
+        ? q.correct
+        : (q.answer !== undefined ? q.answer : q.correctIndex);
+
       return {
         id,
         title: q.title || q.question || 'Untitled Question',
         imageUrl: q.imageUrl || null,
         options,
-        correct: q.correct !== undefined ? parseInt(q.correct, 10) : 0,
-        timeLimit: q.timeLimit !== undefined ? parseInt(q.timeLimit, 10) : 30,
-        points: q.points !== undefined ? (parseInt(q.points, 10) || 100) : 100,
+        correct: parseCorrectIndex(rawCorrect, options),
+        timeLimit: q.timeLimit !== undefined && q.timeLimit !== null ? (parseInt(q.timeLimit, 10) || 0) : 30,
+        points: q.points !== undefined && q.points !== null ? (parseInt(q.points, 10) || 100) : 100,
         sourceSession: q.sourceSession || sourceSession || state.eventCode
       };
     }
@@ -1567,7 +1623,7 @@
         }
         renderLeaderboard();
 
-        alert(`Compaction complete! ${result.usersCompacted} user score(s) aggregated; ${result.rowsRemoved} incremental score row(s) cleaned up.`);
+        alert(`Compaction complete! ${result.usersCompacted} user score(s) aggregated; ${result.rowsRemoved} row(s) cleaned up.`);
       } catch (err) {
         alert(`Compaction error: ${err.message}`);
       }
@@ -1604,7 +1660,7 @@
       const sqConfig = state.sideQuizCatalog[cleanCode];
       let deck = [];
       if (sqConfig && sqConfig.questions && sqConfig.questions.length > 0) {
-        deck = sqConfig.questions;
+        deck = sqConfig.questions.map((q, idx) => normalizeQuestionItem(q, cleanCode, `${cleanCode}_q_${idx}`));
       } else {
         const seriesQuestions = getAllSeriesQuestions();
         deck = seriesQuestions.length > 0 ? seriesQuestions : state.quizDeck;
@@ -1624,7 +1680,7 @@
     function loadSideQuizQuestion(index) {
       if (index < 0 || index >= state.sideQuizQuestions.length) return;
       state.sideQuizIndex = index;
-      const q = state.sideQuizQuestions[index];
+      const q = normalizeQuestionItem(state.sideQuizQuestions[index], state.eventCode, `side_q_${index}`);
       const qId = q.id || q.title || `side_q_${index}`;
 
       state.activeQuizQuestion = q;
@@ -1672,6 +1728,7 @@
       state.eventCode = clean;
       state.questions = [];
       state.lastQuestionsClearedAt = 0;
+      state.lastQuizClearedAt = loadClearedTimestamp(clean);
       state.quizDeck = [];
       state.deckMap = new Map();
       state.snapshotTotalsByUser = new Map();
@@ -1682,6 +1739,7 @@
       state.lastResetPulseId = 0;
       state.activeQuizQuestion = null;
       state.activeQuizQuestionId = null;
+      state.activeQuizQuestionStartedAt = null;
       state.hasSubmittedAnswer = false;
       state.isSubmittingAnswer = false;
       state.userSelectedOption = null;
@@ -1759,11 +1817,12 @@
         state.activeQuizTimer = null;
       }
 
+      const normalizedStart = normalizeTimestampMs(startedAtMs);
       state.activeQuizQuestionId = questionId;
-      state.activeQuizQuestionStartedAt = startedAtMs;
+      state.activeQuizQuestionStartedAt = normalizedStart;
 
       const updateTimer = () => {
-        const elapsedSeconds = Math.floor((Date.now() - startedAtMs) / 1000);
+        const elapsedSeconds = Math.max(0, Math.floor((Date.now() - normalizedStart) / 1000));
         state.quizElapsedTime = elapsedSeconds;
 
         if (durationSeconds <= 0) {
@@ -1786,7 +1845,6 @@
 
     function shouldPollPulse() {
       if (document.hidden) return false;
-      // Audience devices in a live session must always poll for newly released questions
       if (state.view === 'audience' && !state.sideQuizActive) return true;
       return Boolean(state.autoRefreshEnabled);
     }
@@ -2021,8 +2079,14 @@
             }
 
             if (p.event_type === 'quiz_clear') {
-              const clearedAt = (meta && meta.clearedAt) ? Number(meta.clearedAt) : (p.created_at ? new Date(p.created_at).getTime() : Date.now());
-              if (clearedAt > state.lastQuizClearedAt) state.lastQuizClearedAt = clearedAt;
+              const rawCleared = (meta && meta.clearedAt)
+                ? Number(meta.clearedAt)
+                : (p.created_at ? new Date(p.created_at).getTime() : Date.now());
+              const clearedAt = normalizeTimestampMs(rawCleared);
+              if (clearedAt >= state.lastQuizClearedAt) {
+                state.lastQuizClearedAt = clearedAt;
+                saveClearedTimestamp(cleanCode, clearedAt);
+              }
 
               if (!state.activeQuizQuestionStartedAt || clearedAt >= state.activeQuizQuestionStartedAt) {
                 state.activeQuizQuestion = null;
@@ -2048,9 +2112,10 @@
             }
 
             if (p.event_type === 'quiz_release' && meta && meta.quiz) {
-              const q = meta.quiz;
-              const startedAt = Number(meta.startedAt) || (p.created_at ? new Date(p.created_at).getTime() : 0);
-              if (startedAt && startedAt <= state.lastQuizClearedAt) return;
+              const q = normalizeQuestionItem(meta.quiz, cleanCode);
+              const rawStart = meta.startedAt ?? (p.created_at ? new Date(p.created_at).getTime() : 0);
+              const startedAt = normalizeTimestampMs(rawStart);
+              if (state.lastQuizClearedAt && startedAt <= state.lastQuizClearedAt) return;
 
               if (state.activeQuizQuestionId !== q.id || !state.activeQuizQuestion) {
                 const qKey = q.id || q.title;
@@ -2066,7 +2131,7 @@
                 state.totalResponses = 0;
                 state.countedAnswerUsers.clear();
                 state.spotlightedItem = { type: 'quiz', data: q };
-                startQuizTimer(q.id, q.timeLimit !== undefined ? Number(q.timeLimit) : 30, startedAt || Date.now());
+                startQuizTimer(q.id, q.timeLimit !== undefined ? Number(q.timeLimit) : 30, startedAt);
 
                 if (state.view === 'audience' && !state.sideQuizActive) {
                   shouldJumpAudienceToQuiz = true;
@@ -2083,7 +2148,7 @@
             if (p.event_type === 'quiz_stop' && meta) {
               if (state.activeQuizQuestion) {
                 state.quizTimeRemaining = 0;
-                state.activeQuizQuestion.stoppedAt = meta.stoppedAt || Date.now();
+                state.activeQuizQuestion.stoppedAt = normalizeTimestampMs(meta.stoppedAt);
                 if (state.activeQuizTimer) {
                   clearInterval(state.activeQuizTimer);
                   state.activeQuizTimer = null;
@@ -2099,7 +2164,12 @@
             if (p.event_type === 'side_quiz_save' && meta && meta.code) {
               const series = getLectureSeries(state.eventCode);
               loadSideQuizCatalog();
-              state.sideQuizCatalog[meta.code] = meta;
+              state.sideQuizCatalog[meta.code] = {
+                ...meta,
+                questions: Array.isArray(meta.questions)
+                  ? meta.questions.map((q, idx) => normalizeQuestionItem(q, meta.code, `${meta.code}_q_${idx}`))
+                  : []
+              };
               try { localStorage.setItem(`pulse_side_catalog_${series}`, JSON.stringify(state.sideQuizCatalog)); } catch (e) {}
             }
 
@@ -2377,7 +2447,8 @@
       const series = getLectureSeries(state.eventCode);
       if (editingCode && editingCode !== codeInput) delete state.sideQuizCatalog[editingCode];
 
-      state.sideQuizCatalog[codeInput] = { code: codeInput, title: titleInput || `Side Quiz ${codeInput}`, questions: sideQuizBuilderQuestions };
+      const normalizedQuestions = sideQuizBuilderQuestions.map((q, idx) => normalizeQuestionItem(q, codeInput, `${codeInput}_q_${idx}`));
+      state.sideQuizCatalog[codeInput] = { code: codeInput, title: titleInput || `Side Quiz ${codeInput}`, questions: normalizedQuestions };
       try { localStorage.setItem(`pulse_side_catalog_${series}`, JSON.stringify(state.sideQuizCatalog)); } catch (e) {}
 
       cancelEditSideQuiz();
@@ -2474,7 +2545,7 @@
 
         const codeInput = parsed.code.trim().toUpperCase();
         const titleInput = parsed.title ? parsed.title.trim() : `Side Quiz ${codeInput}`;
-        const questions = parsed.questions;
+        const questions = parsed.questions.map((q, idx) => normalizeQuestionItem(q, codeInput, `${codeInput}_q_${idx}`));
 
         const series = getLectureSeries(state.eventCode);
         state.sideQuizCatalog[codeInput] = { code: codeInput, title: titleInput, questions };
@@ -2739,13 +2810,14 @@
       const cleanCode = state.eventCode.replace(/^#/, '').trim().toUpperCase();
       const seriesName = getLectureSeries(cleanCode);
       const editingId = document.getElementById('editingQuizId').value;
+      const opts = [o0, o1, o2 || "Option C", o3 || "Option D"];
       const quizItem = {
         id: editingId || ("q_" + Date.now()),
         title,
         imageUrl: imageUrl || null,
-        options: [o0, o1, o2 || "Option C", o3 || "Option D"],
-        correct: correctIndex,
-        timeLimit,
+        options: opts,
+        correct: parseCorrectIndex(correctIndex, opts),
+        timeLimit: Number.isNaN(timeLimit) ? 30 : timeLimit,
         points,
         sourceSession: cleanCode
       };
@@ -2782,7 +2854,8 @@
       document.getElementById('option3').value = quiz.options[3] || '';
 
       const radios = document.querySelectorAll('input[name="correctOption"]');
-      if (radios[quiz.correct]) radios[quiz.correct].checked = true;
+      const idx = parseCorrectIndex(quiz.correct, quiz.options);
+      if (radios[idx]) radios[idx].checked = true;
 
       document.getElementById('newQuizTimer').value = quiz.timeLimit !== undefined ? quiz.timeLimit : 30;
       document.getElementById('newQuizPoints').value = quiz.points || 100;
@@ -2836,9 +2909,10 @@
     }
 
     async function releaseQuizQuestion(quizId) {
-      const quiz = state.quizDeck.find(q => String(q.id || q.title || q.question) === String(quizId));
-      if (!quiz) return;
+      const rawQuiz = state.quizDeck.find(q => String(q.id || q.title || q.question) === String(quizId));
+      if (!rawQuiz) return;
 
+      const quiz = normalizeQuestionItem(rawQuiz, state.eventCode);
       const effectiveTimeLimit = state.presenterTimerMode ? (quiz.timeLimit !== undefined ? Number(quiz.timeLimit) : 30) : 0;
       const releasedQuiz = { ...quiz, timeLimit: effectiveTimeLimit };
 
@@ -2881,6 +2955,7 @@
     async function clearActivePollAndReturnWaiting() {
       const now = Date.now();
       state.lastQuizClearedAt = now;
+      saveClearedTimestamp(state.eventCode, now);
       state.activeQuizQuestion = null;
       state.activeQuizQuestionId = null;
       state.activeQuizQuestionStartedAt = null;
@@ -2924,7 +2999,6 @@
         return;
       }
 
-      // Lock immediately in state, session storage, and live DOM buttons before any async or prompt work
       state.hasSubmittedAnswer = true;
       state.isSubmittingAnswer = true;
       state.userSelectedOption = selectedIndex;
@@ -2947,7 +3021,8 @@
         return;
       }
 
-      const isCorrect = selectedIndex === activeQ.correct;
+      const correctIdx = parseCorrectIndex(activeQ.correct, activeQ.options);
+      const isCorrect = selectedIndex === correctIdx;
       updateUserStreak(state.userName, isCorrect);
       if (isCorrect) playSound('success');
 
@@ -3192,6 +3267,7 @@
         state.userSelectedOption = recordedChoice;
       }
 
+      const correctIdx = parseCorrectIndex(activeQ.correct, activeQ.options);
       const isUnlimited = (Number(activeQ.timeLimit) === 0 || !state.presenterTimerMode) && !state.sideQuizActive;
       const showAnswerAndVotes = state.sideQuizActive
         ? state.hasSubmittedAnswer
@@ -3199,7 +3275,7 @@
 
       const isLocked = Boolean(state.hasSubmittedAnswer || state.isSubmittingAnswer || showAnswerAndVotes);
 
-      if (showAnswerAndVotes && state.userSelectedOption !== null && state.userSelectedOption === activeQ.correct && !state.confettiFired) {
+      if (showAnswerAndVotes && state.userSelectedOption !== null && state.userSelectedOption === correctIdx && !state.confettiFired) {
         state.confettiFired = true;
         confetti({ particleCount: 60, spread: 70, origin: { y: 0.7 } });
       }
@@ -3237,8 +3313,8 @@
           ` : ''}
 
           ${showAnswerAndVotes && !state.sideQuizActive ? `
-            <div class="p-3.5 rounded-xl text-center text-xs font-extrabold border ${state.userSelectedOption === activeQ.correct ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'}">
-              ${state.userSelectedOption === activeQ.correct ? '🎉 Time’s Up! You got it RIGHT!' : (state.userSelectedOption !== null ? '⏱️ Time’s Up! Check the highlighted correct answer below.' : '⏱️ Time’s Up! See the correct answer highlighted below.')}
+            <div class="p-3.5 rounded-xl text-center text-xs font-extrabold border ${state.userSelectedOption === correctIdx ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'}">
+              ${state.userSelectedOption === correctIdx ? '🎉 Time’s Up! You got it RIGHT!' : (state.userSelectedOption !== null ? '⏱️ Time’s Up! Check the highlighted correct answer below.' : '⏱️ Time’s Up! See the correct answer highlighted below.')}
             </div>
           ` : (state.hasSubmittedAnswer && !showAnswerAndVotes && !state.sideQuizActive ? `
             <div class="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-center text-xs text-amber-600 dark:text-amber-400 font-bold animate-pulse">
@@ -3254,7 +3330,7 @@
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             ${(activeQ.options || []).map((opt, idx) => {
-              const isCorrect = idx === activeQ.correct;
+              const isCorrect = idx === correctIdx;
               const isSelected = state.userSelectedOption === idx;
               const count = state.responseCounts[idx] || 0;
               const pct = state.totalResponses > 0 ? Math.round((count / state.totalResponses) * 100) : 0;
@@ -3336,6 +3412,7 @@
         `;
       } else if (item.type === 'quiz') {
         const q = item.data;
+        const correctIdx = parseCorrectIndex(q.correct, q.options);
         const isUnlimited = Number(q.timeLimit) === 0 || !state.presenterTimerMode;
         const showAnswer = isUnlimited ? (q.stoppedAt || (state.quizTimeRemaining === 0 && state.activeQuizTimer === null)) : (state.quizTimeRemaining <= 0);
 
@@ -3386,7 +3463,7 @@
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               ${(q.options || []).map((opt, idx) => {
-                const isCorrect = idx === q.correct;
+                const isCorrect = idx === correctIdx;
                 const count = state.responseCounts[idx] || 0;
                 const pct = state.totalResponses > 0 ? Math.round((count / state.totalResponses) * 100) : 0;
                 const style = kahootStyles[idx % 4];
