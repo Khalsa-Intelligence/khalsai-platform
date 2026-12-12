@@ -19,6 +19,53 @@ export async function onRequestPost(context) {
     const userAgent = request.headers.get('user-agent') || 'unknown';
     const cleanEventCode = eventCode ? String(eventCode).replace(/^#/, '').trim().toUpperCase() : null;
 
+    if (eventType === 'quiz_clear') {
+      if (!cleanEventCode) {
+        return new Response(JSON.stringify({ error: 'eventCode is required to clear active quiz' }), {
+          status: 400,
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      }
+
+      const clearedAt = Number(metadata?.clearedAt) || Date.now();
+      await env.PULSE_DB.batch([
+        env.PULSE_DB.prepare(
+          `DELETE FROM pulse_events
+           WHERE TRIM(UPPER(REPLACE(COALESCE(event_code, ''), '#', ''))) = ?
+             AND event_type IN ('quiz_release', 'quiz_stop')`
+        ).bind(cleanEventCode),
+        env.PULSE_DB.prepare(
+          `INSERT INTO pulse_events (session_id, user_id, event_type, event_code, metadata, ip_address, user_agent)
+           VALUES (?, ?, 'quiz_clear', ?, ?, ?, ?)`
+        ).bind(
+          sessionId,
+          userId || null,
+          cleanEventCode,
+          JSON.stringify({ ...(metadata || {}), eventCode: cleanEventCode, clearedAt }),
+          ipAddress,
+          userAgent
+        ),
+      ]);
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          message: 'Active quiz cleared for session',
+          clearedAt,
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+          },
+        }
+      );
+    }
+
     if (eventType === 'questions_clear') {
       if (!cleanEventCode) {
         return new Response(JSON.stringify({ error: 'eventCode is required to clear questions' }), {
