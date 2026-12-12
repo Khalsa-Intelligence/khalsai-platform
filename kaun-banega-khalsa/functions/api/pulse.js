@@ -174,16 +174,19 @@ export async function onRequestPost(context) {
         }
       }
 
-      batchStatements.push(
-        env.PULSE_DB.prepare(
-          `DELETE FROM pulse_events
-           WHERE TRIM(UPPER(REPLACE(COALESCE(event_code, ''), '#', ''))) = ?
-             AND event_type IN ('ping', 'reaction', 'quiz_release', 'quiz_clear', 'quiz_stop', 'spotlight_question')`
-        ).bind(cleanEventCode)
-      );
+      const noiseDeleteStmt = env.PULSE_DB.prepare(
+        `DELETE FROM pulse_events
+         WHERE TRIM(UPPER(REPLACE(COALESCE(event_code, ''), '#', ''))) = ?
+           AND event_type IN ('ping', 'reaction', 'quiz_release', 'quiz_clear', 'quiz_stop', 'spotlight_question')`
+      ).bind(cleanEventCode);
+      batchStatements.push(noiseDeleteStmt);
 
+      let totalDeleted = 0;
       if (batchStatements.length > 0) {
-        await env.PULSE_DB.batch(batchStatements);
+        const batchResults = await env.PULSE_DB.batch(batchStatements);
+        for (const res of batchResults || []) {
+          totalDeleted += Number(res?.meta?.changes) || 0;
+        }
       }
 
       return new Response(
@@ -191,7 +194,7 @@ export async function onRequestPost(context) {
           success: true,
           message: 'Session compacted safely',
           usersCompacted: finalTotals.size,
-          rowsRemoved: idsToDelete.length,
+          rowsRemoved: totalDeleted,
         }),
         {
           status: 200,
